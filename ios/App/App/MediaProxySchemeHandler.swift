@@ -50,8 +50,20 @@ final class MediaProxySchemeHandler: NSObject, WKURLSchemeHandler, URLSessionDat
         guard let url = request.url,
               let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
               let target = query.first(where: { $0.name == "url" })?.value,
-              let targetURL = URL(string: target),
-              targetURL.scheme == "https" else { return nil }
+              let resolvedURL = URL(string: target),
+              resolvedURL.scheme == "https" else { return nil }
+
+        var targetURL = resolvedURL
+        if targetURL.host?.hasSuffix("googlevideo.com") == true,
+           let range = request.value(forHTTPHeaderField: "Range"),
+           let spec = Self.rangeQuery(from: range),
+           var components = URLComponents(url: targetURL, resolvingAgainstBaseURL: false) {
+            var items = components.queryItems ?? []
+            items.removeAll { $0.name == "range" }
+            items.append(URLQueryItem(name: "range", value: spec))
+            components.queryItems = items
+            if let updated = components.url { targetURL = updated }
+        }
 
         var upstream = URLRequest(url: targetURL)
         if let encoded = query.first(where: { $0.name == "h" })?.value,
@@ -65,6 +77,15 @@ final class MediaProxySchemeHandler: NSObject, WKURLSchemeHandler, URLSessionDat
             upstream.setValue(range, forHTTPHeaderField: "Range")
         }
         return upstream
+    }
+
+    /// googlevideo throttles a plain download. WebKit's Range header has to become
+    /// the `range` query the media server actually honors.
+    private static func rangeQuery(from header: String) -> String? {
+        let trimmed = header.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("bytes=") else { return nil }
+        let spec = String(trimmed.dropFirst(6))
+        return spec.isEmpty ? nil : spec
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
