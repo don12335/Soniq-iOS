@@ -9,6 +9,11 @@ import WebKit
 /// Range requests WebKit makes while buffering and seeking) is forwarded with those headers and
 /// the response is passed back chunk by chunk, so playback starts as soon as data arrives and
 /// nothing is written to disk.
+///
+/// On iOS, AVFoundation often asks the scheme handler for media without a Range header.
+/// A bare googlevideo download stalls and then resets, which cuts playback off. Those requests
+/// are fetched as one closed byte range and answered with HTTP 200 plus Content-Length, which
+/// is what the iOS media loader requires when it did not send Range.
 final class MediaProxySchemeHandler: NSObject, WKURLSchemeHandler, URLSessionDataDelegate {
     static let scheme = "soniq-media"
 
@@ -60,8 +65,8 @@ final class MediaProxySchemeHandler: NSObject, WKURLSchemeHandler, URLSessionDat
               let resolvedURL = URL(string: target),
               resolvedURL.scheme == "https" else { return nil }
 
-        // Keep the signed googlevideo URL unchanged. Adding a `range` query makes the
-        // server report the chunk length as the whole file, and WebKit then refuses to play.
+        // Keep the signed googlevideo URL unchanged. A `range` query makes the server
+        // report the chunk length as the whole file, and the media loader then refuses to play.
         var upstream = URLRequest(url: resolvedURL)
         upstream.timeoutInterval = 300
         if let encoded = query.first(where: { $0.name == "h" })?.value,
@@ -71,13 +76,20 @@ final class MediaProxySchemeHandler: NSObject, WKURLSchemeHandler, URLSessionDat
                 upstream.setValue(value, forHTTPHeaderField: name)
             }
         }
-        if let range = request.value(forHTTPHeaderField: "Range") {
+        if let range = Self.clientRange(request) {
             upstream.setValue(range, forHTTPHeaderField: "Range")
         } else if resolvedURL.host?.hasSuffix("googlevideo.com") == true {
-            // A bare googlevideo download stalls after the first buffer.
+            // iOS media requests frequently omit Range. Ask for the whole file as one range
+            // so googlevideo keeps sending past the first buffer.
             upstream.setValue(Self.fullRangeHeader(for: resolvedURL), forHTTPHeaderField: "Range")
         }
         return upstream
+    }
+
+    private static func clientRange(_ request: URLRequest) -> String? {
+        guard let range = request.value(forHTTPHeaderField: "Range")?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !range.isEmpty else { return nil }
+        return range
     }
 
     private static func fullRangeHeader(for url: URL) -> String {
@@ -93,16 +105,21 @@ final class MediaProxySchemeHandler: NSObject, WKURLSchemeHandler, URLSessionDat
         return Int(piece.split(separator: "=").last ?? "")
     }
 
-    private static func coversWholeFile(_ contentRange: String?) -> Bool {
-        guard let contentRange else { return false }
-        // bytes 0-1300630/1300631
-        let parts = contentRange.split(separator: " ")
-        guard parts.count == 2 else { return false }
-        let bounds = parts[1].split(separator: "/")
-        guard bounds.count == 2, let total = Int(bounds[1]), total > 0 else { return false }
-        let span = bounds[0].split(separator: "-")
-        guard span.count == 2, let start = Int(span[0]), let end = Int(span[1]) else { return false }
-        return start == 0 && end == total - 1
+    private static func embeddedStreamURL(from schemeURL: URL) -> URL? {
+        guard let query = URLComponents(url: schemeURL, resolvingAgainstBaseURL: false)?.queryItems,
+              let target = query.first(where: { $0.name == "url" })?.value else { return nil }
+        return URL(string: target)
+    }
+
+    private static func header(_ headers: [String: String], named name: String) -> String? {
+        headers.first { $0.key.caseInsensitiveCompare(name) == .orderedSame }?.value
+    }
+
+    private static func setHeader(_ headers: inout [String: String], name: String, value: String) {
+        if let existing = headers.keys.first(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) {
+            headers.removeValue(forKey: existing)
+        }
+        headers[name] = value
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
@@ -133,15 +150,25 @@ final class MediaProxySchemeHandler: NSObject, WKURLSchemeHandler, URLSessionDat
             headers["Access-Control-Allow-Headers"] = "Range, Origin"
             headers["Access-Control-Expose-Headers"] = "Content-Range, Content-Length, Accept-Ranges"
             headers["Accept-Ranges"] = "bytes"
-            // A request with no Range header must look like a normal 200 when the
-            // upstream range covered the whole file.
+            if Self.header(headers, named: "Content-Type") == nil {
+                headers["Content-Type"] = "audio/mp4"
+            }
+
+            let streamURL = Self.embeddedStreamURL(from: url)
+            let total = streamURL.flatMap { Self.clen(in: $0.absoluteString) }
             var status = http.statusCode
-            let contentRange = headers.first { $0.key.caseInsensitiveCompare("Content-Range") == .orderedSame }?.value
-            if schemeTask.request.value(forHTTPHeaderField: "Range") == nil,
-               status == 206,
-               Self.coversWholeFile(contentRange) {
+            // iOS media loads that omitted Range must see a normal 200 with a length.
+            // A 206 here makes AVFoundation reject the source.
+            if Self.clientRange(schemeTask.request) == nil, status == 206 || status == 200 {
                 status = 200
                 headers = headers.filter { $0.key.caseInsensitiveCompare("Content-Range") != .orderedSame }
+                if Self.header(headers, named: "Content-Length") == nil, let total, total > 0 {
+                    Self.setHeader(&headers, name: "Content-Length", value: String(total))
+                }
+            } else if Self.header(headers, named: "Content-Length") == nil,
+                      let contentRange = Self.header(headers, named: "Content-Range"),
+                      let length = Self.rangeLength(contentRange) {
+                Self.setHeader(&headers, name: "Content-Length", value: String(length))
             }
             let proxied = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)
             schemeTask.didReceive(proxied ?? response)
@@ -149,6 +176,15 @@ final class MediaProxySchemeHandler: NSObject, WKURLSchemeHandler, URLSessionDat
             schemeTask.didReceive(response)
         }
         completionHandler(.allow)
+    }
+
+    /// `bytes 10-20/100` is 11 bytes.
+    private static func rangeLength(_ contentRange: String) -> Int? {
+        let parts = contentRange.split(separator: " ")
+        guard parts.count == 2 else { return nil }
+        let span = parts[1].split(separator: "/").first?.split(separator: "-")
+        guard let span, span.count == 2, let start = Int(span[0]), let end = Int(span[1]), end >= start else { return nil }
+        return end - start + 1
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
