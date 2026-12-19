@@ -14,7 +14,14 @@ final class MediaProxySchemeHandler: NSObject, WKURLSchemeHandler, URLSessionDat
 
     // delegate callbacks run on the main queue, the same thread WebKit calls start/stop on,
     // so the task maps below need no locking
-    private lazy var session = URLSession(configuration: .default, delegate: self, delegateQueue: .main)
+    private lazy var session: URLSession = {
+        let config = URLSessionConfiguration.default
+        // A throttled media response can pause longer than the default 60s gap.
+        config.timeoutIntervalForRequest = 300
+        config.timeoutIntervalForResource = 60 * 60
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config, delegate: self, delegateQueue: .main)
+    }()
     private var schemeTasks: [Int: WKURLSchemeTask] = [:]
     private var dataTasks: [ObjectIdentifier: URLSessionDataTask] = [:]
 
@@ -54,18 +61,13 @@ final class MediaProxySchemeHandler: NSObject, WKURLSchemeHandler, URLSessionDat
               resolvedURL.scheme == "https" else { return nil }
 
         var targetURL = resolvedURL
-        if targetURL.host?.hasSuffix("googlevideo.com") == true,
-           let range = request.value(forHTTPHeaderField: "Range"),
-           let spec = Self.rangeQuery(from: range),
-           var components = URLComponents(url: targetURL, resolvingAgainstBaseURL: false) {
-            var items = components.queryItems ?? []
-            items.removeAll { $0.name == "range" }
-            items.append(URLQueryItem(name: "range", value: spec))
-            components.queryItems = items
-            if let updated = components.url { targetURL = updated }
+        let clientRange = request.value(forHTTPHeaderField: "Range")
+        if let ranged = Self.googlevideoURL(resolvedURL, rangeHeader: clientRange) {
+            targetURL = ranged
         }
 
         var upstream = URLRequest(url: targetURL)
+        upstream.timeoutInterval = 300
         if let encoded = query.first(where: { $0.name == "h" })?.value,
            let data = encoded.data(using: .utf8),
            let headers = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
@@ -79,13 +81,37 @@ final class MediaProxySchemeHandler: NSObject, WKURLSchemeHandler, URLSessionDat
         return upstream
     }
 
-    /// googlevideo throttles a plain download. WebKit's Range header has to become
-    /// the `range` query the media server actually honors.
-    private static func rangeQuery(from header: String) -> String? {
+    /// googlevideo stalls a plain download after the first buffer. The byte range
+    /// has to be the `range` query, including the first request that has no Range header.
+    private static func googlevideoURL(_ url: URL, rangeHeader: String?) -> URL? {
+        guard url.host?.hasSuffix("googlevideo.com") == true,
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        let total = components.queryItems?.first(where: { $0.name == "clen" })?.value.flatMap(Int.init)
+        let spec: String
+        if let rangeHeader, let parsed = byteRange(from: rangeHeader, total: total) {
+            spec = parsed
+        } else if let total, total > 0 {
+            spec = "0-\(total - 1)"
+        } else {
+            return nil
+        }
+        var items = components.queryItems ?? []
+        items.removeAll { $0.name == "range" }
+        items.append(URLQueryItem(name: "range", value: spec))
+        components.queryItems = items
+        return components.url
+    }
+
+    /// `bytes=10-20` stays `10-20`. `bytes=10-` becomes `10-<clen-1>` when the length is known.
+    private static func byteRange(from header: String, total: Int?) -> String? {
         let trimmed = header.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.lowercased().hasPrefix("bytes=") else { return nil }
         let spec = String(trimmed.dropFirst(6))
-        return spec.isEmpty ? nil : spec
+        let parts = spec.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let start = parts.first, !start.isEmpty else { return nil }
+        if parts.count == 2, !parts[1].isEmpty { return "\(start)-\(parts[1])" }
+        if let total, total > 0 { return "\(start)-\(total - 1)" }
+        return "\(start)-"
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
@@ -107,7 +133,15 @@ final class MediaProxySchemeHandler: NSObject, WKURLSchemeHandler, URLSessionDat
             headers["Access-Control-Allow-Methods"] = "GET, HEAD, OPTIONS"
             headers["Access-Control-Allow-Headers"] = "Range, Origin"
             headers["Access-Control-Expose-Headers"] = "Content-Range, Content-Length, Accept-Ranges"
-            let proxied = HTTPURLResponse(url: url, statusCode: http.statusCode, httpVersion: "HTTP/1.1", headerFields: headers)
+            headers["Accept-Ranges"] = "bytes"
+            // A request with no Range header must look like a normal 200, even when
+            // googlevideo answered the range query with 206.
+            var status = http.statusCode
+            if schemeTask.request.value(forHTTPHeaderField: "Range") == nil && status == 206 {
+                status = 200
+                headers = headers.filter { $0.key.caseInsensitiveCompare("Content-Range") != .orderedSame }
+            }
+            let proxied = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)
             schemeTask.didReceive(proxied ?? response)
         } else {
             schemeTask.didReceive(response)
