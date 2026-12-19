@@ -60,13 +60,9 @@ final class MediaProxySchemeHandler: NSObject, WKURLSchemeHandler, URLSessionDat
               let resolvedURL = URL(string: target),
               resolvedURL.scheme == "https" else { return nil }
 
-        var targetURL = resolvedURL
-        let clientRange = request.value(forHTTPHeaderField: "Range")
-        if let ranged = Self.googlevideoURL(resolvedURL, rangeHeader: clientRange) {
-            targetURL = ranged
-        }
-
-        var upstream = URLRequest(url: targetURL)
+        // Keep the signed googlevideo URL unchanged. Adding a `range` query makes the
+        // server report the chunk length as the whole file, and WebKit then refuses to play.
+        var upstream = URLRequest(url: resolvedURL)
         upstream.timeoutInterval = 300
         if let encoded = query.first(where: { $0.name == "h" })?.value,
            let data = encoded.data(using: .utf8),
@@ -77,41 +73,36 @@ final class MediaProxySchemeHandler: NSObject, WKURLSchemeHandler, URLSessionDat
         }
         if let range = request.value(forHTTPHeaderField: "Range") {
             upstream.setValue(range, forHTTPHeaderField: "Range")
+        } else if resolvedURL.host?.hasSuffix("googlevideo.com") == true {
+            // A bare googlevideo download stalls after the first buffer.
+            upstream.setValue(Self.fullRangeHeader(for: resolvedURL), forHTTPHeaderField: "Range")
         }
         return upstream
     }
 
-    /// googlevideo stalls a plain download after the first buffer. The byte range
-    /// has to be the `range` query, including the first request that has no Range header.
-    private static func googlevideoURL(_ url: URL, rangeHeader: String?) -> URL? {
-        guard url.host?.hasSuffix("googlevideo.com") == true,
-              var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
-        let total = components.queryItems?.first(where: { $0.name == "clen" })?.value.flatMap(Int.init)
-        let spec: String
-        if let rangeHeader, let parsed = byteRange(from: rangeHeader, total: total) {
-            spec = parsed
-        } else if let total, total > 0 {
-            spec = "0-\(total - 1)"
-        } else {
-            return nil
+    private static func fullRangeHeader(for url: URL) -> String {
+        if let total = clen(in: url.absoluteString), total > 0 {
+            return "bytes=0-\(total - 1)"
         }
-        var items = components.queryItems ?? []
-        items.removeAll { $0.name == "range" }
-        items.append(URLQueryItem(name: "range", value: spec))
-        components.queryItems = items
-        return components.url
+        return "bytes=0-"
     }
 
-    /// `bytes=10-20` stays `10-20`. `bytes=10-` becomes `10-<clen-1>` when the length is known.
-    private static func byteRange(from header: String, total: Int?) -> String? {
-        let trimmed = header.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.lowercased().hasPrefix("bytes=") else { return nil }
-        let spec = String(trimmed.dropFirst(6))
-        let parts = spec.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
-        guard let start = parts.first, !start.isEmpty else { return nil }
-        if parts.count == 2, !parts[1].isEmpty { return "\(start)-\(parts[1])" }
-        if let total, total > 0 { return "\(start)-\(total - 1)" }
-        return "\(start)-"
+    private static func clen(in raw: String) -> Int? {
+        guard let match = raw.range(of: "[?&]clen=([0-9]+)", options: .regularExpression) else { return nil }
+        let piece = String(raw[match])
+        return Int(piece.split(separator: "=").last ?? "")
+    }
+
+    private static func coversWholeFile(_ contentRange: String?) -> Bool {
+        guard let contentRange else { return false }
+        // bytes 0-1300630/1300631
+        let parts = contentRange.split(separator: " ")
+        guard parts.count == 2 else { return false }
+        let bounds = parts[1].split(separator: "/")
+        guard bounds.count == 2, let total = Int(bounds[1]), total > 0 else { return false }
+        let span = bounds[0].split(separator: "-")
+        guard span.count == 2, let start = Int(span[0]), let end = Int(span[1]) else { return false }
+        return start == 0 && end == total - 1
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
@@ -123,7 +114,15 @@ final class MediaProxySchemeHandler: NSObject, WKURLSchemeHandler, URLSessionDat
         if let http = response as? HTTPURLResponse {
             var headers: [String: String] = [:]
             for (key, value) in http.allHeaderFields {
-                guard let name = key as? String, let text = value as? String else { continue }
+                guard let name = key as? String else { continue }
+                let text: String
+                if let string = value as? String {
+                    text = string
+                } else if let number = value as? NSNumber {
+                    text = number.stringValue
+                } else {
+                    continue
+                }
                 // URLSession already decoded the body
                 if name.caseInsensitiveCompare("Content-Encoding") == .orderedSame { continue }
                 headers[name] = text
@@ -134,10 +133,13 @@ final class MediaProxySchemeHandler: NSObject, WKURLSchemeHandler, URLSessionDat
             headers["Access-Control-Allow-Headers"] = "Range, Origin"
             headers["Access-Control-Expose-Headers"] = "Content-Range, Content-Length, Accept-Ranges"
             headers["Accept-Ranges"] = "bytes"
-            // A request with no Range header must look like a normal 200, even when
-            // googlevideo answered the range query with 206.
+            // A request with no Range header must look like a normal 200 when the
+            // upstream range covered the whole file.
             var status = http.statusCode
-            if schemeTask.request.value(forHTTPHeaderField: "Range") == nil && status == 206 {
+            let contentRange = headers.first { $0.key.caseInsensitiveCompare("Content-Range") == .orderedSame }?.value
+            if schemeTask.request.value(forHTTPHeaderField: "Range") == nil,
+               status == 206,
+               Self.coversWholeFile(contentRange) {
                 status = 200
                 headers = headers.filter { $0.key.caseInsensitiveCompare("Content-Range") != .orderedSame }
             }
